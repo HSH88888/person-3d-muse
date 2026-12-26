@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>person-3d — 사람 3D 모델 뷰어</title>
+<style>
+  *{box-sizing:border-box} html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+    background:radial-gradient(120% 90% at 50% 20%,#f4f4f6 0%,#d9dade 55%,#b9bbc0 100%)}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #c:active{cursor:grabbing}
+  .panel{position:fixed;left:12px;top:12px;z-index:2;background:rgba(255,255,255,.82);backdrop-filter:blur(8px);
+    border:1px solid rgba(0,0,0,.08);border-radius:14px;padding:12px 14px;max-width:min(92vw,340px);color:#222;
+    box-shadow:0 8px 28px rgba(0,0,0,.14)}
+  .panel h1{font-size:17px;margin:0 0 2px} .panel p{font-size:12px;line-height:1.55;margin:4px 0;color:#555}
+  .row{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+  button{border:1px solid rgba(0,0,0,.16);background:#fff;border-radius:999px;padding:7px 12px;font-size:13px;cursor:pointer}
+  button.on{background:#222;color:#fff;border-color:#222}
+  .hint{position:fixed;right:12px;bottom:12px;z-index:2;background:rgba(20,20,24,.72);color:#fff;border-radius:10px;
+    padding:8px 11px;font-size:12px;line-height:1.6;max-width:92vw}
+  #stat{font-size:11px;color:#888;margin-top:7px}
+  @media(max-width:640px){.panel{padding:10px 12px}.panel p{display:none}.hint{font-size:11px}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="panel">
+  <h1>person-3d</h1>
+  <p id="desc">Microsoft Rocketbox 실사 아바타(Female_Adult_08)입니다. 회색 티셔츠·청바지, A포즈.</p>
+  <div class="row" id="models">
+    <button data-model="glb" class="on">고품질 모델</button>
+    <button data-model="proc">절차적 모델</button>
+  </div>
+  <div class="row" id="poses">
+    <button data-pose="a" class="on">A포즈</button>
+    <button data-pose="stand">서기</button>
+    <button data-pose="walk">걷기</button>
+    <button data-pose="raise">팔 들기</button>
+  </div>
+  <div class="row">
+    <button id="pants">바지: 청바지</button>
+    <button id="spin">자동 회전</button>
+    <button id="wire">와이어프레임</button>
+    <button id="reset">시점 초기화</button>
+    <button id="export">OBJ 내보내기</button>
+  </div>
+  <div id="stat"></div>
+</div>
+<div class="hint">드래그: 360° 자유 회전(위아래 제한 없음) · 휠/핀치: 확대·축소<br>
+  오른쪽 드래그·두 손가락 이동: 화면 이동<br>
+  <span style="opacity:.75">모델: Microsoft Rocketbox (MIT, © 2020 Microsoft) · 변환 rocketbox-threejs (MIT)</span></div>
+<script src="model-data.js"></script>
+
+<script>
+"use strict";
+/* ================= 벡터/쿼터니언 ================= */
+const V={
+  add:(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]],
+  sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],
+  mul:(a,s)=>[a[0]*s,a[1]*s,a[2]*s],
+  dot:(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],
+  cross:(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],
+  len:a=>Math.hypot(a[0],a[1],a[2]),
+  norm:a=>{const l=V.len(a)||1;return[a[0]/l,a[1]/l,a[2]/l];},
+  lerp:(a,b,t)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t]
+};
+const Q={
+  axis:(ax,ang)=>{const s=Math.sin(ang/2);return[ax[0]*s,ax[1]*s,ax[2]*s,Math.cos(ang/2)];},
+  mul:(a,b)=>[a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
+              a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+              a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],
+              a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]],
+  rot:(q,v)=>{const u=[q[0],q[1],q[2]],s=q[3];
+    return V.add(V.add(V.mul(u,2*V.dot(u,v)),V.mul(v,s*s-V.dot(u,u))),V.mul(V.cross(u,v),2*s));},
+  norm:q=>{const l=Math.hypot(...q)||1;return q.map(x=>x/l);}
+};
+function rotEuler(p,e){ // XYZ 회전
+  let[x,y,z]=p;const[cx,sx,cy,sy,cz,sz]=[Math.cos(e[0]),Math.sin(e[0]),Math.cos(e[1]),Math.sin(e[1]),Math.cos(e[2]),Math.sin(e[2])];
+  [y,z]=[y*cx-z*sx,y*sx+z*cx]; [x,z]=[x*cy+z*sy,-x*sy+z*cy]; [x,y]=[x*cz-y*sz,x*sz+y*cz];
+  return[x,y,z];
+}
+const hex=h=>[parseInt(h.slice(1,3),16)/255,parseInt(h.slice(3,5),16)/255,parseInt(h.slice(5,7),16)/255];
+
+/* ================= 메시 빌더 ================= */
+/* 재질: 나중에 조명을 얹을 수 있게 diffuse/roughness/metalness를 분리해 둔다.
+   지금 렌더링은 기본 조명 하나만 쓰고, 정점 색은 재질 안의 세부 색(스티치 등)이다. */
+const MATERIALS={
+  skin:  {diffuse:"#f0c8a8",roughness:0.62,metalness:0.0},
+  hair:  {diffuse:"#17130f",roughness:0.38,metalness:0.0},
+  shirt: {diffuse:"#f7f7f5",roughness:0.85,metalness:0.0},
+  pants: {diffuse:"#40679c",roughness:0.88,metalness:0.0},
+  shoes: {diffuse:"#fafafa",roughness:0.55,metalness:0.0},
+  eyes:  {diffuse:"#2a1c12",roughness:0.18,metalness:0.0},
+  lips:  {diffuse:"#c47a72",roughness:0.45,metalness:0.0},
+  ground:{diffuse:"#8f9299",roughness:1.0, metalness:0.0}
+};
+class Mesh{
+  constructor(){this.pos=[];this.nor=[];this.col=[];this.idx=[];this.parts=0;
+    this.material="skin";this.groups=[];} // groups: {material,start,count} (idx 기준)
+  mat(name){this.material=name;}
+  v(p,n,c,a=1){this.pos.push(...p);this.nor.push(...V.norm(n));this.col.push(c[0],c[1],c[2],a);return this.pos.length/3-1;}
+  tri(a,b,c){const g=this.groups[this.groups.length-1];
+    if(!g||g.material!==this.material||g.start+g.count!==this.idx.length)
+      this.groups.push({material:this.material,start:this.idx.length,count:0});
+    this.groups[this.groups.length-1].count+=3;
+    this.idx.push(a,b,c);}
+  quad(a,b,c,d){this.tri(a,b,c);this.tri(a,c,d);}
+
+  ellipsoid(c,r,color,e=[0,0,0],seg=20,rings=14){
+    this.parts++;const base=this.pos.length/3;
+    for(let i=0;i<=rings;i++){const ph=Math.PI*i/rings,sp=Math.sin(ph),cp=Math.cos(ph);
+      for(let j=0;j<=seg;j++){const th=2*Math.PI*j/seg;
+        const d=[sp*Math.cos(th),cp,sp*Math.sin(th)];
+        const p=V.add(c,rotEuler([d[0]*r[0],d[1]*r[1],d[2]*r[2]],e));
+        const n=rotEuler([d[0]/r[0],d[1]/r[1],d[2]/r[2]],e);
+        this.v(p,n,color);}}
+    for(let i=0;i<rings;i++)for(let j=0;j<seg;j++){
+      const a=base+i*(seg+1)+j,b=a+seg+1;this.quad(a,b,a+1,b+1);}
+  }
+  // 두 점 사이 테이퍼 캡슐(팔다리·손가락·머리카락 가닥 등)
+  segment(a,b,r1,r2,color,flat=1,seg=16,caps=true){
+    this.parts++;
+    const dir=V.norm(V.sub(b,a));
+    let u=V.cross(dir,[0,0,1]); if(V.len(u)<1e-4)u=[1,0,0]; u=V.norm(u);
+    const w=V.norm(V.cross(dir,u));
+    const ring=(p,r)=>{const ids=[];
+      for(let j=0;j<=seg;j++){const t=2*Math.PI*j/seg,co=Math.cos(t),si=Math.sin(t);
+        const off=V.add(V.mul(u,co*r),V.mul(w,si*r*flat));
+        ids.push(this.v(V.add(p,off),V.norm(V.add(V.mul(u,co),V.mul(w,si))),color));}
+      return ids;};
+    const A=ring(a,r1),B=ring(b,r2);
+    for(let j=0;j<seg;j++)this.quad(A[j],B[j],A[j+1],B[j+1]);
+    if(caps){this.ellipsoid(a,[r1,r1,r1*flat],color,[0,0,0],seg,10);
+             this.ellipsoid(b,[r2,r2,r2*flat],color,[0,0,0],seg,10);}
+  }
+  box(c,s,color,e=[0,0,0]){
+    this.parts++;
+    const faces=[[[0,0,1],[1,0,0],[0,1,0]],[[0,0,-1],[-1,0,0],[0,1,0]],
+                 [[1,0,0],[0,0,-1],[0,1,0]],[[-1,0,0],[0,0,1],[0,1,0]],
+                 [[0,1,0],[1,0,0],[0,0,-1]],[[0,-1,0],[1,0,0],[0,0,1]]];
+    for(const[n,u,w]of faces){const ids=[];
+      for(const[su,sw]of[[-1,-1],[1,-1],[1,1],[-1,1]]){
+        const local=[(n[0]*s[0]+u[0]*su*s[0]+w[0]*sw*s[0])/2,
+                     (n[1]*s[1]+u[1]*su*s[1]+w[1]*sw*s[1])/2,
+                     (n[2]*s[2]+u[2]*su*s[2]+w[2]*sw*s[2])/2];
+        ids.push(this.v(V.add(c,rotEuler(local,e)),rotEuler(n,e),color));}
+      this.quad(ids[0],ids[1],ids[2],ids[3]);}
+  }
+  torus(c,R,r,color,e=[0,0,0],seg=28,tube=10,arc=Math.PI*2){
+    this.parts++;const base=this.pos.length/3;
+    for(let i=0;i<=seg;i++){const t=arc*i/seg,ct=Math.cos(t),st=Math.sin(t);
+      for(let j=0;j<=tube;j++){const p2=2*Math.PI*j/tube,cp=Math.cos(p2),sp=Math.sin(p2);
+        const local=[(R+r*cp)*ct,(R+r*cp)*st,r*sp];
+        const n=[cp*ct,cp*st,sp];
+        this.v(V.add(c,rotEuler(local,e)),rotEuler(n,e),color);}}
+    for(let i=0;i<seg;i++)for(let j=0;j<tube;j++){
+      const a=base+i*(tube+1)+j,b=a+tube+1;this.quad(a,b,a+1,b+1);}
+  }
+  // 세로 프로파일 회전체(티셔츠 몸통·골반) profile: [y, rx, rz, cz]
+  lathe(profile,color,seg=28){
+    this.parts++;const rings=[];
+    for(const[y,rx,rz,cz]of profile){const ids=[];
+      for(let j=0;j<=seg;j++){const t=2*Math.PI*j/seg,co=Math.cos(t),si=Math.sin(t);
+        ids.push(this.v([co*rx,y,cz+si*rz],[co/rx,0.15,si/rz],color));}
+      rings.push(ids);}
+    for(let i=0;i<rings.length-1;i++)for(let j=0;j<seg;j++)
+      this.quad(rings[i][j],rings[i+1][j],rings[i][j+1],rings[i+1][j+1]);
+  }
+  disc(c,r,color,alpha){
+    this.parts++;const center=this.v(c,[0,1,0],color,alpha);const ids=[];
+    for(let j=0;j<=48;j++){const t=2*Math.PI*j/48;
+      ids.push(this.v([c[0]+Math.cos(t)*r,c[1],c[2]+Math.sin(t)*r*0.72],[0,1,0],color,alpha));}
+    for(let j=0;j<48;j++)this.tri(center,ids[j+1],ids[j]);
+  }
+}
+
+/* ================= 색상 ================= */
+const C={
+  skin:hex("#f0c8a8"), skinShade:hex("#e2b28c"), cheek:hex("#eeb49a"),
+  hair:hex("#17130f"), hairHi:hex("#2c241c"),
+  shirt:hex("#f7f7f5"), shirtShade:hex("#e3e4e8"),
+  jeans:hex("#40679c"), jeansDark:hex("#33557f"), stitch:hex("#c8a15c"),
+  black:hex("#17181d"), shoe:hex("#fafafa"), sole:hex("#e8e8e8"), lace:hex("#d9d9de"),
+  white:hex("#ffffff"), iris:hex("#2a1c12"), lip:hex("#c47a72"), lipDark:hex("#9c554e"),
+  nail:hex("#f6ddd2"), brow:hex("#241a12")
+};
+
+/* ================= 사람 모델 ================= */
+function buildPerson(pose,pants,phase=0){
+  const m=new Mesh();
+  const jeans=pants==="jeans";
+  MATERIALS.pants.diffuse=jeans?"#40679c":"#17181d";
+  const pantCol=jeans?C.jeans:C.black, pantDark=jeans?C.jeansDark:hex("#0c0d10");
+  const legR=jeans?1:0.88; // 레깅스는 더 타이트하게
+
+  /* ---- 포즈 파라미터 ---- */
+  // arm: 어깨에서 바깥으로 벌어진 각도(라디안, 0=아래), swing: 앞뒤 흔들림, elbow: 팔꿈치 굽힘
+  let P={arm:0.74,swing:0,elbow:0.06,legSwing:0,knee:0.03,hipY:0,lean:0,headTilt:0};
+  if(pose==="stand")P={...P,arm:0.14,elbow:0.10};
+  if(pose==="raise")P={...P,arm:2.75,elbow:0.08,headTilt:-0.12};
+  if(pose==="walk"){const s=Math.sin(phase);
+    P={...P,arm:0.20,swing:0.55*s,elbow:0.45+0.2*s,legSwing:0.52*s,knee:0.25,
+       hipY:0.018*Math.abs(Math.cos(phase))-0.012,lean:0.05};}
+  const hipY=0.865+P.hipY;
+
+  /* ---- 다리 + 신발 ---- */
+  m.mat("pants");
+  for(const side of[-1,1]){
+    const swing=side>0?P.legSwing:-P.legSwing;
+    const hip=[side*0.088,hipY,0];
+    const knee=[side*0.082,hipY-0.40,Math.sin(swing)*0.40];
+    const kneeBend=pose==="walk"?(side>0?Math.max(0,-Math.sin(phase)):Math.max(0,Math.sin(phase)))*0.7:P.knee;
+    const ankle=[side*0.080,0.095,knee[2]-Math.sin(kneeBend)*0.38+ (pose==="walk"?Math.sin(swing)*0.05:0)];
+    // 허벅지(바지) — 위쪽은 굵고 무릎으로 갈수록 가늘게, 근육 볼륨 추가
+    m.segment(hip,knee,0.089*legR,0.058*legR,pantCol,0.92,20);
+    m.ellipsoid(V.lerp(hip,knee,0.32),[0.088*legR,0.15,0.082*legR],pantCol);
+    m.ellipsoid(knee,[0.058*legR,0.062,0.058*legR],pantCol);            // 무릎
+    // 종아리 — 장딴지 볼륨
+    m.segment(knee,ankle,0.056*legR,0.036*legR,pantCol,0.9,18);
+    m.ellipsoid(V.lerp(knee,ankle,0.25),[0.054*legR,0.11,0.055*legR],pantCol);
+    // 바지 밑단
+    m.segment(V.lerp(knee,ankle,0.93),ankle,0.041*legR,0.040*legR,pantDark,0.9,18);
+    if(jeans){ // 옆 솔기 스티치
+      const off=[side*0.082,0,0.012];
+      m.segment(V.add(V.lerp(hip,knee,0.05),off),V.add(knee,[side*0.056,0,0.01]),0.0035,0.003,C.stitch,1,6,false);
+      m.segment(V.add(knee,[side*0.054,0,0.01]),V.add(ankle,[side*0.038,0,0.008]),0.003,0.0025,C.stitch,1,6,false);
+    }
+    m.mat("skin"); // 발목 피부
+    m.segment(ankle,[ankle[0],0.055,ankle[2]+0.01],0.030,0.027,C.skin,0.9,14);
+    m.mat("shoes"); /* 흰 스니커즈: 밑창·갑피·토캡·발가락 볼륨·끈·뒤꿈치 */
+    const fz=ankle[2]+0.035;
+    m.ellipsoid([ankle[0],0.020,fz+0.02],[0.052,0.021,0.125],C.sole);                 // 밑창
+    m.ellipsoid([ankle[0],0.048,fz+0.015],[0.049,0.036,0.115],C.shoe);                // 갑피
+    m.ellipsoid([ankle[0],0.040,fz+0.105],[0.047,0.030,0.045],C.shoe);                // 토캡
+    for(let tI=0;tI<5;tI++) // 신발 앞코에 비치는 발가락 볼륨
+      m.ellipsoid([ankle[0]+(tI-2)*0.017,0.034,fz+0.128-Math.abs(tI-2)*0.006],
+                  [0.0095,0.011,0.016],C.shoe);
+    m.ellipsoid([ankle[0],0.062,fz-0.075],[0.046,0.045,0.035],C.shoe);                // 뒤꿈치
+    m.box([ankle[0],0.082,fz+0.01],[0.052,0.016,0.085],C.shoe,[-0.35,0,0]);           // 혀
+    for(let l=0;l<4;l++){const lz=fz+0.055-l*0.026,ly=0.072+l*0.007;
+      m.segment([ankle[0]-0.026,ly,lz],[ankle[0]+0.026,ly,lz-0.008],0.0045,0.0045,C.lace,1,8,false);
+      m.segment([ankle[0]+0.026,ly,lz],[ankle[0]-0.026,ly,lz-0.008],0.0045,0.0045,C.lace,1,8,false);}
+  }
+
+  /* ---- 골반(바지 상단) ---- */
+  m.mat("pants");
+  m.lathe([[hipY-0.055,0.150,0.104,0],[hipY+0.03,0.163,0.112,-0.002],
+           [hipY+0.115,0.155,0.106,0],[hipY+0.165,0.140,0.096,0.002]],pantCol);
+  m.ellipsoid([0,hipY+0.01,-0.055],[0.145,0.105,0.075],pantCol);       // 엉덩이
+  if(jeans){
+    m.torus([0,hipY+0.158,0.002],0.128,0.016,C.jeansDark,[Math.PI/2,0,0],32,8); // 허리밴드
+    m.ellipsoid([0,hipY+0.155,0.098],[0.011,0.011,0.006],hex("#b9bec7"));       // 단추
+    m.segment([0,hipY+0.145,0.100],[0,hipY+0.045,0.108],0.0035,0.0035,C.stitch,1,6,false); // 앞 지퍼선
+    for(const side of[-1,1]){ // 앞 주머니
+      m.box([side*0.098,hipY+0.095,0.082],[0.075,0.085,0.018],C.jeansDark,[0.1,side*0.35,side*0.15]);
+      m.segment([side*0.062,hipY+0.135,0.096],[side*0.132,hipY+0.075,0.066],0.003,0.003,C.stitch,1,6,false);
+      m.box([side*0.082,hipY+0.045,-0.098],[0.085,0.095,0.016],C.jeansDark,[-0.08,side*-0.15,0]); // 뒤 주머니
+    }
+  }
+
+  /* ---- 몸통: 흰 반팔 티셔츠 ---- */
+  m.mat("shirt");
+  const lean=P.lean, cz=y=>Math.sin(lean)*(y-1.0);
+  m.lathe([[0.958,0.150,0.102,cz(0.958)],[0.985,0.148,0.100,cz(0.985)],[1.06,0.136,0.092,cz(1.06)],
+           [1.14,0.140,0.096,cz(1.14)],[1.22,0.152,0.104,cz(1.22)],
+           [1.30,0.158,0.104,cz(1.30)],[1.37,0.150,0.096,cz(1.37)],
+           [1.425,0.118,0.080,cz(1.425)]],C.shirt);
+  for(const side of[-1,1]) // 가슴 볼륨(티셔츠 아래)
+    m.ellipsoid([side*0.060,1.245,0.058+cz(1.245)],[0.055,0.058,0.040],C.shirt);
+  m.ellipsoid([0,1.395,cz(1.395)-0.01],[0.155,0.055,0.095],C.shirt);   // 어깨선
+  m.torus([0,0.965,cz(0.965)],0.134,0.011,C.shirtShade,[Math.PI/2,0,0],32,8); // 밑단
+  m.torus([0,1.438,cz(1.438)+0.008],0.058,0.013,C.shirtShade,[Math.PI/2-0.25,0,0],28,8); // 라운드넥 칼라
+
+  /* ---- 목·쇄골 ---- */
+  m.mat("skin");
+  m.segment([0,1.40,cz(1.40)],[0,1.535,cz(1.535)+0.004],0.047,0.042,C.skin,0.92,18);
+  for(const side of[-1,1])
+    m.segment([side*0.012,1.432,0.052+cz(1.432)],[side*0.105,1.418,0.040+cz(1.418)],0.007,0.006,C.skinShade,0.7,8,false);
+
+  /* ---- 팔 + 손 ---- */
+  for(const side of[-1,1]){
+    const swing=side>0?-P.swing:P.swing;
+    const sh=[side*0.163,1.392,cz(1.392)];
+    const dirU=V.norm([side*Math.sin(P.arm),-Math.cos(P.arm),Math.sin(swing)*0.8]);
+    const elbow=V.add(sh,V.mul(dirU,0.27));
+    const dirF=V.norm(V.add(dirU,[0,P.elbow*0.55,Math.sin(swing)*0.25+P.elbow*0.35]));
+    const wrist=V.add(elbow,V.mul(dirF,0.245));
+    m.mat("shirt");
+    m.ellipsoid(sh,[0.058,0.062,0.058],C.shirt);                        // 어깨
+    // 반팔 소매 + 소매단
+    const sleeveEnd=V.add(sh,V.mul(dirU,0.135));
+    m.segment(sh,sleeveEnd,0.058,0.053,C.shirt,0.95,20);
+    m.segment(V.add(sh,V.mul(dirU,0.115)),sleeveEnd,0.054,0.053,C.shirtShade,0.95,20);
+    m.mat("skin"); // 상완·전완(피부)
+    m.segment(sleeveEnd,elbow,0.046,0.038,C.skin,0.92,18);
+    m.ellipsoid(V.lerp(sh,elbow,0.55),[0.047,0.085,0.045],C.skin,[0,0,side*P.arm]);
+    m.ellipsoid(elbow,[0.038,0.040,0.038],C.skin);                      // 팔꿈치
+    m.segment(elbow,wrist,0.040,0.027,C.skin,0.9,18);
+    m.ellipsoid(V.lerp(elbow,wrist,0.28),[0.041,0.075,0.039],C.skin,[0,0,side*P.arm]);
+    /* 손: 손바닥 + 손가락 5개(각 3마디) + 손톱. 손바닥은 앞(+z)을 향함 */
+    const d=dirF;                                                        // 손가락 방향
+    let s=V.norm([d[1],-d[0],0]); if(side<0)s=V.mul(s,-1);              // 손가락 펼침 축
+    const palmC=V.add(wrist,V.mul(d,0.048));
+    m.ellipsoid(palmC,[0.042,0.055,0.016],C.skin,[0,0,Math.atan2(d[1],d[0])+Math.PI/2]);
+    m.ellipsoid(V.add(palmC,[0,0,0.008]),[0.034,0.042,0.012],C.cheek,[0,0,Math.atan2(d[1],d[0])+Math.PI/2]); // 손바닥 볼
+    const fingerLen=[0.072,0.082,0.076,0.060];                           // 검지~새끼
+    for(let f=0;f<4;f++){
+      const off=(f-1.5)*0.0195;
+      let p=V.add(V.add(wrist,V.mul(d,0.088)),V.mul(s,off));
+      let fd=V.norm(V.add(d,V.mul(s,(f-1.5)*0.10)));
+      const segL=[0.42,0.34,0.24];
+      for(let k=0;k<3;k++){
+        const len=fingerLen[f]*segL[k];
+        const q=V.add(p,V.mul(fd,len));
+        m.segment(p,q,0.0085-k*0.0012,0.0075-k*0.0012,C.skin,0.9,10);
+        p=q; fd=V.norm(V.add(fd,[0,0,-0.16]));                          // 살짝 오므림
+      }
+      m.ellipsoid(V.add(p,[0,0,0.004]),[0.006,0.008,0.003],C.nail);      // 손톱
+    }
+    // 엄지(안쪽에서 비스듬히)
+    let tp=V.add(V.add(wrist,V.mul(d,0.038)),V.mul(s,-0.040));
+    let td=V.norm(V.add(V.mul(d,0.55),V.mul(s,-0.85)));
+    for(let k=0;k<2;k++){const q=V.add(tp,V.mul(td,k?0.034:0.042));
+      m.segment(tp,q,0.0105-k*0.0015,0.0095-k*0.0015,C.skin,0.9,10);tp=q;
+      td=V.norm(V.add(td,[0,0,0.10]));}
+    m.ellipsoid(V.add(tp,[0,0,0.005]),[0.007,0.009,0.003],C.nail);
+  }
+
+  /* ---- 머리 ---- */
+  m.mat("skin");
+  const hc=[0,1.612,cz(1.612)+0.006], tilt=P.headTilt;
+  const H=(x,y,z)=>[hc[0]+x,hc[1]+y+Math.sin(tilt)*z,hc[2]+z*Math.cos(tilt)-Math.sin(tilt)*y*0.3];
+  m.ellipsoid(hc,[0.086,0.108,0.092],C.skin);                            // 두개골·얼굴
+  m.ellipsoid(H(0,-0.055,0.018),[0.066,0.062,0.070],C.skin);             // 턱·하관
+  m.ellipsoid(H(0,-0.098,0.040),[0.030,0.024,0.030],C.skin);             // 턱끝
+  for(const side of[-1,1]){
+    m.ellipsoid(H(side*0.048,-0.028,0.055),[0.034,0.040,0.034],C.cheek); // 볼
+    m.ellipsoid(H(side*0.084,-0.012,-0.004),[0.014,0.028,0.020],C.skin);// 귀
+    m.ellipsoid(H(side*0.092,-0.010,-0.002),[0.007,0.016,0.011],C.skinShade);
+    m.mat("eyes"); /* 눈: 흰자·홍채·동공·하이라이트·쌍꺼풀선 */
+    m.ellipsoid(H(side*0.0335,0.008,0.082),[0.0155,0.0095,0.008],C.white);
+    m.ellipsoid(H(side*0.0335,0.008,0.089),[0.0072,0.0072,0.004],C.iris);
+    m.ellipsoid(H(side*0.0335,0.008,0.0925),[0.0034,0.0034,0.0025],hex("#0a0705"));
+    m.ellipsoid(H(side*0.0305,0.012,0.094),[0.0018,0.0018,0.0012],C.white);
+    m.segment(H(side*0.019,0.020,0.086),H(side*0.048,0.019,0.080),0.0018,0.0018,C.skinShade,1,6,false);
+    m.mat("hair"); /* 눈썹 */
+    m.segment(H(side*0.014,0.034,0.086),H(side*0.036,0.038,0.084),0.0032,0.0036,C.brow,0.6,8,false);
+    m.segment(H(side*0.036,0.038,0.084),H(side*0.056,0.032,0.074),0.0036,0.0022,C.brow,0.6,8,false);
+  }
+  m.mat("skin"); /* 코: 콧대·코끝·콧방울·콧구멍 */
+  m.segment(H(0,0.018,0.088),H(0,-0.022,0.100),0.008,0.010,C.skin,0.8,12);
+  m.ellipsoid(H(0,-0.030,0.102),[0.013,0.011,0.011],C.skin);
+  for(const side of[-1,1]){
+    m.ellipsoid(H(side*0.013,-0.036,0.094),[0.008,0.007,0.008],C.skin);
+    m.ellipsoid(H(side*0.007,-0.042,0.098),[0.0035,0.0025,0.003],C.skinShade);
+  }
+  m.mat("lips"); /* 입: 윗입술·아랫입술·입선 */
+  m.ellipsoid(H(0,-0.062,0.082),[0.021,0.006,0.008],C.lip);
+  m.ellipsoid(H(0,-0.072,0.080),[0.018,0.007,0.008],C.lip);
+  m.segment(H(-0.020,-0.067,0.086),H(0.020,-0.067,0.086),0.0016,0.0016,C.lipDark,1,6,false);
+  m.segment(H(0,-0.048,0.090),H(0,-0.058,0.086),0.002,0.002,C.skinShade,1,6,false); // 인중
+
+  /* ---- 머리카락: 검은 포니테일 ---- */
+  m.mat("hair");
+  m.ellipsoid(H(0,0.038,-0.026),[0.088,0.092,0.094],C.hair);             // 정수리·뒷머리 캡
+  m.ellipsoid(H(0,0.082,-0.012),[0.080,0.052,0.082],C.hair);             // 윗머리 볼륨
+  for(const side of[-1,1]){
+    m.ellipsoid(H(side*0.080,0.028,-0.024),[0.024,0.058,0.060],C.hair);  // 옆머리
+    m.segment(H(side*0.030,0.108,0.030),H(side*0.072,0.055,-0.045),0.010,0.008,C.hairHi,0.5,8,false); // 가르마 결
+    m.segment(H(side*0.012,0.115,0.018),H(side*0.058,0.075,-0.055),0.008,0.007,C.hair,0.5,8,false);
+  }
+  m.ellipsoid(H(0,-0.010,-0.072),[0.074,0.085,0.045],C.hair);            // 뒷머리
+  // 포니테일: 묶음 위치에서 등 뒤로 떨어지는 가닥들
+  const tie=H(0,0.005,-0.108);
+  m.torus(tie,0.026,0.009,hex("#26262b"),[0.5,0,0],20,8);                // 머리끈
+  const tailPts=[tie,[0.004,1.50,-0.150],[-0.002,1.40,-0.162],[0.003,1.315,-0.150],[0,1.255,-0.128]];
+  for(let i=0;i<tailPts.length-1;i++)
+    m.segment(tailPts[i],tailPts[i+1],0.034-i*0.006,0.028-i*0.006,C.hair,0.82,16);
+  for(const off of[-0.018,0.018])                                        // 잔머리 가닥
+    m.segment(V.add(tie,[off,0,0]),[off*1.4,1.34,-0.150],0.008,0.004,C.hairHi,0.8,8);
+
+  /* ---- 바닥 그림자·원형 받침 ---- */
+  m.mat("ground");
+  m.disc([0,0.001,0],0.62,hex("#8f9299"),0.35);
+  m.disc([0,0.003,0.01],0.34,hex("#5c5f66"),0.28);
+  m.torus([0,0.004,0],0.62,0.004,hex("#ffffff"),[Math.PI/2,0,0],64,6);
+  return m;
+}
+
+/* ================= WebGL ================= */
+const canvas=document.getElementById("c");
+const gl=canvas.getContext("webgl",{antialias:true,alpha:true});
+if(!gl)document.body.insertAdjacentHTML("beforeend","<p style='position:fixed;inset:auto 12px 60px 12px'>WebGL을 사용할 수 없습니다.</p>");
+const VS=`attribute vec3 p;attribute vec3 n;attribute vec4 c;attribute vec2 uv;
+uniform mat4 mvp;uniform mat4 mv;varying vec3 N;varying vec3 Vp;varying vec4 C;varying vec2 Uv;
+void main(){vec4 wp=mv*vec4(p,1.0);Vp=wp.xyz;N=mat3(mv)*n;C=c;Uv=uv;gl_Position=mvp*vec4(p,1.0);}`;
+const FS=`precision mediump float;varying vec3 N;varying vec3 Vp;varying vec4 C;varying vec2 Uv;
+uniform sampler2D tex;uniform float useTex;
+// 기본 조명 하나(방향광+환경광). 조명 고도화는 다음 단계.
+void main(){vec3 n=normalize(N);
+ vec3 l=normalize(vec3(0.55,0.85,0.75));
+ float d=max(dot(n,l),0.0);
+ vec4 base=C;
+ if(useTex>0.5){base=texture2D(tex,Uv);if(base.a<0.08)discard;}
+ vec3 col=base.rgb*(0.52+0.58*d);
+ gl_FragColor=vec4(col,base.a*C.a);}`;
+function shader(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+const prog=gl.createProgram();
+gl.attachShader(prog,shader(gl.VERTEX_SHADER,VS));
+gl.attachShader(prog,shader(gl.FRAGMENT_SHADER,FS));
+gl.linkProgram(prog);gl.useProgram(prog);
+const loc={p:gl.getAttribLocation(prog,"p"),n:gl.getAttribLocation(prog,"n"),
+           c:gl.getAttribLocation(prog,"c"),uv:gl.getAttribLocation(prog,"uv"),
+           mvp:gl.getUniformLocation(prog,"mvp"),mv:gl.getUniformLocation(prog,"mv"),
+           tex:gl.getUniformLocation(prog,"tex"),useTex:gl.getUniformLocation(prog,"useTex")};
+const buf={p:gl.createBuffer(),n:gl.createBuffer(),c:gl.createBuffer(),uv:gl.createBuffer(),
+           i:gl.createBuffer(),e:gl.createBuffer()};
+let drawGroups=[]; // {start,count,texture|null,blend}
+let triCount=0,edgeCount=0,partCount=0;
+function upload(mesh){
+  const put=(b,data)=>{gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.DYNAMIC_DRAW);};
+  put(buf.p,mesh.pos);put(buf.n,mesh.nor);put(buf.c,mesh.col);
+  put(buf.uv,mesh.uv||new Float32Array(mesh.pos.length/3*2));
+  drawGroups=mesh.drawGroups||[{start:0,count:mesh.idx.length,texture:null,blend:false}];
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buf.i);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(mesh.idx),gl.DYNAMIC_DRAW);
+  // 와이어프레임용 모서리
+  const seen=new Set(),edges=[];
+  for(let i=0;i<mesh.idx.length;i+=3)for(let k=0;k<3;k++){
+    const a=mesh.idx[i+k],b=mesh.idx[i+(k+1)%3],key=a<b?a*1e7+b:b*1e7+a;
+    if(!seen.has(key)){seen.add(key);edges.push(a,b);}}
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buf.e);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(edges),gl.DYNAMIC_DRAW);
+  triCount=mesh.idx.length/3;edgeCount=edges.length;partCount=mesh.parts;
+  document.getElementById("stat").textContent=
+    `부품 ${partCount}개 · 삼각형 ${triCount.toLocaleString()}개`;
+}
+gl.getExtension("OES_element_index_uint");
+gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+
+/* 행렬 */
+function perspective(fov,asp,near,far){const f=1/Math.tan(fov/2),d=1/(near-far);
+  return[f/asp,0,0,0, 0,f,0,0, 0,0,(far+near)*d,-1, 0,0,2*far*near*d,0];}
+function mulMat(a,b){const o=new Array(16).fill(0);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++)for(let k=0;k<4;k++)o[c*4+r]+=a[k*4+r]*b[c*4+k];
+  return o;}
+
+/* ================= 카메라: 시야각 제한 없는 자유 회전 =================
+   극각(polar) 제한이 전혀 없습니다. 위에서 정수리를 지나 뒤집어
+   발바닥까지, 어느 방향으로든 계속 돌릴 수 있습니다. */
+let quat=Q.norm(Q.mul(Q.axis([0,1,0],0.35),Q.axis([1,0,0],0.06)));
+let dist=3.4,target=[0,0.88,0];
+const HOME={q:quat.slice(),d:dist,t:target.slice()};
+function viewMatrix(){
+  const right=Q.rot(quat,[1,0,0]),up=Q.rot(quat,[0,1,0]),back=Q.rot(quat,[0,0,1]);
+  const eye=V.add(target,V.mul(back,dist));
+  return[right[0],up[0],back[0],0, right[1],up[1],back[1],0,
+         right[2],up[2],back[2],0,
+         -V.dot(right,eye),-V.dot(up,eye),-V.dot(back,eye),1];
+}
+function rotate(dx,dy){
+  const right=Q.rot(quat,[1,0,0]),up=Q.rot(quat,[0,1,0]);
+  quat=Q.norm(Q.mul(Q.axis(up,-dx*0.0085),quat));
+  quat=Q.norm(Q.mul(Q.axis(right,-dy*0.0085),quat));
+}
+function pan(dx,dy){
+  const right=Q.rot(quat,[1,0,0]),up=Q.rot(quat,[0,1,0]),s=dist*0.0011;
+  target=V.add(target,V.add(V.mul(right,-dx*s),V.mul(up,dy*s)));
+}
+const clampDist=()=>{dist=Math.min(30,Math.max(0.35,dist));};
+
+/* 입력: 마우스 + 터치(드래그 회전, 핀치 줌, 두 손가락 이동) */
+const pointers=new Map();let lastPinch=0,lastMid=null;
+canvas.addEventListener("pointerdown",e=>{canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,b:e.button});lastPinch=0;lastMid=null;});
+canvas.addEventListener("pointermove",e=>{
+  const p=pointers.get(e.pointerId);if(!p)return;
+  const dx=e.clientX-p.x,dy=e.clientY-p.y;p.x=e.clientX;p.y=e.clientY;
+  if(pointers.size===2){
+    const[a,b]=[...pointers.values()];
+    const d=Math.hypot(a.x-b.x,a.y-b.y),mid=[(a.x+b.x)/2,(a.y+b.y)/2];
+    if(lastPinch>0)dist*=lastPinch/d;
+    if(lastMid)pan(mid[0]-lastMid[0],mid[1]-lastMid[1]);
+    lastPinch=d;lastMid=mid;clampDist();return;
+  }
+  if(p.b===2||e.shiftKey)pan(dx,dy);else rotate(dx,dy);
+});
+const endPointer=e=>{pointers.delete(e.pointerId);lastPinch=0;lastMid=null;};
+canvas.addEventListener("pointerup",endPointer);
+canvas.addEventListener("pointercancel",endPointer);
+canvas.addEventListener("contextmenu",e=>e.preventDefault());
+canvas.addEventListener("wheel",e=>{e.preventDefault();
+  dist*=Math.exp(e.deltaY*0.0012);clampDist();},{passive:false});
+
+/* ================= 상태·UI ================= */
+let pose="a",pants="jeans",spin=false,wire=false,phase=0,dirty=true,currentMesh=null;
+const $=id=>document.getElementById(id);
+document.querySelectorAll("#poses button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("#poses button").forEach(x=>x.classList.remove("on"));
+  b.classList.add("on");pose=b.dataset.pose;dirty=true;});
+$("pants").onclick=()=>{pants=pants==="jeans"?"black":"jeans";
+  $("pants").textContent="바지: "+(pants==="jeans"?"청바지":"검은 바지");dirty=true;};
+$("spin").onclick=()=>{spin=!spin;$("spin").classList.toggle("on",spin);};
+$("wire").onclick=()=>{wire=!wire;$("wire").classList.toggle("on",wire);};
+$("reset").onclick=()=>{quat=HOME.q.slice();dist=HOME.d;target=HOME.t.slice();};
+
+
+/* ================= OBJ+MTL 내보내기 (순수 3D 메시) =================
+   정점·법선·면을 그대로 쓰고, 재질 그룹(skin/hair/shirt/pants/shoes/eyes/lips)으로
+   나눠 person.mtl과 함께 zip으로 내려받는다. 바닥(ground)은 제외한다. */
+function exportOBJ(mesh){
+  const remap=new Map(),verts=[],norms=[],faces=[];
+  const vid=i=>{if(!remap.has(i)){remap.set(i,verts.length/3+1);
+    verts.push(mesh.pos[i*3],mesh.pos[i*3+1],mesh.pos[i*3+2]);
+    norms.push(mesh.nor[i*3],mesh.nor[i*3+1],mesh.nor[i*3+2]);}return remap.get(i);};
+  let obj="# person-3d procedural human mesh\nmtllib person.mtl\n";
+  for(const g of mesh.groups){if(g.material==="ground")continue;
+    faces.push("g "+g.material+"\nusemtl "+g.material);
+    for(let i=g.start;i<g.start+g.count;i+=3){
+      const[a,b,c]=[vid(mesh.idx[i]),vid(mesh.idx[i+1]),vid(mesh.idx[i+2])];
+      faces.push(`f ${a}//${a} ${b}//${b} ${c}//${c}`);}}
+  for(let i=0;i<verts.length;i+=3)
+    obj+=`v ${verts[i].toFixed(5)} ${verts[i+1].toFixed(5)} ${verts[i+2].toFixed(5)}\n`;
+  for(let i=0;i<norms.length;i+=3)
+    obj+=`vn ${norms[i].toFixed(5)} ${norms[i+1].toFixed(5)} ${norms[i+2].toFixed(5)}\n`;
+  obj+=faces.join("\n")+"\n";
+  let mtl="# person-3d materials (roughness/metalness는 다음 조명 단계용)\n";
+  for(const[name,mt]of Object.entries(MATERIALS)){if(name==="ground")continue;
+    const d=hex(mt.diffuse);
+    mtl+=`newmtl ${name}\nKd ${d.map(x=>x.toFixed(4)).join(" ")}\n`+
+         `Ks ${(0.25*(1-mt.roughness)).toFixed(4)} ${(0.25*(1-mt.roughness)).toFixed(4)} ${(0.25*(1-mt.roughness)).toFixed(4)}\n`+
+         `Ns ${((1-mt.roughness)*220+8).toFixed(1)}\n# roughness ${mt.roughness} metalness ${mt.metalness}\n\n`;}
+  return{obj,mtl};
+}
+/* 무압축 ZIP 작성(외부 라이브러리 없이) */
+const CRC_TABLE=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;
+  for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+function crc32(bytes){let c=0xFFFFFFFF;
+  for(const b of bytes)c=CRC_TABLE[(c^b)&0xFF]^(c>>>8);return(c^0xFFFFFFFF)>>>0;}
+function zipStore(files){
+  const enc=new TextEncoder();let offset=0;const chunks=[],central=[];
+  const u16=v=>[v&255,(v>>8)&255],u32=v=>[v&255,(v>>8)&255,(v>>16)&255,(v>>24)&255];
+  for(const[name,text]of files){
+    const data=enc.encode(text),nameB=enc.encode(name),crc=crc32(data);
+    const head=new Uint8Array([0x50,0x4B,3,4,...u16(20),...u16(0x800),...u16(0),
+      ...u16(0),...u16(0x21),...u32(crc),...u32(data.length),...u32(data.length),
+      ...u16(nameB.length),...u16(0)]);
+    chunks.push(head,nameB,data);
+    central.push(new Uint8Array([0x50,0x4B,1,2,...u16(20),...u16(20),...u16(0x800),
+      ...u16(0),...u16(0),...u16(0x21),...u32(crc),...u32(data.length),
+      ...u32(data.length),...u16(nameB.length),...u16(0),...u16(0),...u16(0),
+      ...u16(0),...u32(0),...u32(offset)]),nameB);
+    offset+=head.length+nameB.length+data.length;}
+  const cenSize=central.reduce((a,c)=>a+c.length,0);
+  chunks.push(...central,new Uint8Array([0x50,0x4B,5,6,...u16(0),...u16(0),
+    ...u16(files.length),...u16(files.length),...u32(cenSize),...u32(offset),...u16(0)]));
+  return new Blob(chunks,{type:"application/zip"});
+}
+$("export").onclick=()=>{
+  if(!currentMesh)return;
+  const{obj,mtl}=exportOBJ(currentMesh);
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(zipStore([["person.obj",obj],["person.mtl",mtl]]));
+  a.download="person-3d-"+pose+"-"+pants+".zip";a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+};
+
+function resize(){const dpr=Math.min(devicePixelRatio||1,2);
+  canvas.width=innerWidth*dpr;canvas.height=innerHeight*dpr;
+  gl.viewport(0,0,canvas.width,canvas.height);}
+addEventListener("resize",resize);resize();
+
+
+/* ================= GLB 로더 (외부 라이브러리 없이 직접 파싱) =================
+   model.glb: Microsoft Rocketbox Female_Adult_08 (MIT). 일반 GLB(압축 없음)만 읽는다. */
+function parseGLB(bytes){
+  const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  if(dv.getUint32(0,true)!==0x46546C67)throw new Error("GLB 아님");
+  const jsonLen=dv.getUint32(12,true);
+  const gltf=JSON.parse(new TextDecoder().decode(bytes.subarray(20,20+jsonLen)));
+  let off=20+jsonLen; const binLen=dv.getUint32(off,true);
+  const bin=bytes.subarray(off+8,off+8+binLen);
+  const comp={5120:Int8Array,5121:Uint8Array,5122:Int16Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array};
+  const compSize={5120:1,5121:1,5122:2,5123:2,5125:4,5126:4};
+  const typeN={SCALAR:1,VEC2:2,VEC3:3,VEC4:4};
+  function accessor(i){
+    const a=gltf.accessors[i],bv=gltf.bufferViews[a.bufferView];
+    const n=typeN[a.type],cs=compSize[a.componentType];
+    const stride=bv.byteStride&&bv.byteStride!==n*cs?bv.byteStride:n*cs;
+    const src=new comp[a.componentType](bin.buffer,bin.byteOffset+(bv.byteOffset||0)+(a.byteOffset||0),
+      Math.min((bv.byteLength-(a.byteOffset||0))/cs, a.count*stride/cs));
+    if(stride===n*cs)return src.slice(0,a.count*n);
+    const out=new comp[a.componentType](a.count*n);
+    for(let k=0;k<a.count;k++)out.set(src.subarray(k*stride/cs,k*stride/cs+n),k*n);
+    return out;
+  }
+  const mesh={pos:[],nor:[],col:[],uv:[],idx:[],parts:0,drawGroups:[]};
+  const textures=gltf.images.map(im=>{
+    const bv=gltf.bufferViews[im.bufferView];
+    const blob=new Blob([bin.subarray(bv.byteOffset||0,(bv.byteOffset||0)+bv.byteLength)],{type:im.mimeType});
+    const tex=gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D,tex);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([200,200,200,255]));
+    const img=new Image();
+    img.onload=()=>{gl.bindTexture(gl.TEXTURE_2D,tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+      gl.generateMipmap(gl.TEXTURE_2D);};
+    img.src=URL.createObjectURL(blob);
+    return tex;
+  });
+  for(const prim of gltf.meshes[0].primitives){
+    const pos=accessor(prim.attributes.POSITION),nor=accessor(prim.attributes.NORMAL);
+    const uv=accessor(prim.attributes.TEXCOORD_0),idx=accessor(prim.indices);
+    const base=mesh.pos.length/3,start=mesh.idx.length;
+    mesh.pos.push(...pos);mesh.nor.push(...nor);mesh.uv.push(...uv);
+    for(let i=0;i<pos.length/3;i++)mesh.col.push(1,1,1,1);
+    for(const i of idx)mesh.idx.push(base+i);
+    const mat=gltf.materials[prim.material]||{};
+    const texIdx=mat.pbrMetallicRoughness?.baseColorTexture?.index;
+    mesh.drawGroups.push({start,count:idx.length,
+      texture:texIdx!==undefined?textures[gltf.textures[texIdx].source]:null,
+      blend:mat.alphaMode==="BLEND"});
+    mesh.parts++;
+  }
+  return mesh;
+}
+let glbMesh=null,modelMode="glb";
+try{
+  const b64=window.MODEL_GLB_B64||"";
+  const raw=atob(b64),bytes=new Uint8Array(raw.length);
+  for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+  glbMesh=parseGLB(bytes);
+}catch(e){console.error("GLB 로드 실패",e);modelMode="proc";}
+document.querySelectorAll("#models button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("#models button").forEach(x=>x.classList.remove("on"));
+  b.classList.add("on");modelMode=b.dataset.model;dirty=true;
+  const proc=modelMode==="proc";
+  document.getElementById("poses").style.display=proc?"":"none";
+  $("pants").style.display=proc?"":"none";
+  $("export").style.display=proc?"":"none";
+  $("desc").textContent=proc
+    ?"참고 사진을 기준으로 절차적으로 만든 모델입니다. 검은 포니테일, 흰 티셔츠, A포즈."
+    :"Microsoft Rocketbox 실사 아바타(Female_Adult_08)입니다. 회색 티셔츠·청바지, A포즈.";
+});
+if(modelMode==="glb"){document.getElementById("poses").style.display="none";
+  $("pants").style.display="none";$("export").style.display="none";}
+
+let lastT=performance.now(),lastBuild=0;
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt=Math.min(0.05,(now-lastT)/1000);lastT=now;
+  if(spin)quat=Q.norm(Q.mul(Q.axis([0,1,0],dt*0.7),quat));
+  if(modelMode==="proc"&&pose==="walk"){phase+=dt*5.2;if(now-lastBuild>33)dirty=true;}
+  if(dirty){currentMesh=(modelMode==="glb"&&glbMesh)?glbMesh:buildPerson(pose,pants,phase);
+    upload(currentMesh);dirty=false;lastBuild=now;}
+  gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const mv=viewMatrix();
+  const mvp=mulMat(perspective(0.72,canvas.width/canvas.height,0.02,100),mv);
+  gl.uniformMatrix4fv(loc.mvp,false,mvp);
+  gl.uniformMatrix4fv(loc.mv,false,mv);
+  const bind=(b,l,size)=>{gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,size,gl.FLOAT,false,0,0);};
+  bind(buf.p,loc.p,3);bind(buf.n,loc.n,3);bind(buf.c,loc.c,4);bind(buf.uv,loc.uv,2);
+  gl.uniform1i(loc.tex,0);
+  if(wire){gl.uniform1f(loc.useTex,0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buf.e);
+    gl.drawElements(gl.LINES,edgeCount,gl.UNSIGNED_INT,0);}
+  else{gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buf.i);
+    for(const g of drawGroups){
+      gl.uniform1f(loc.useTex,g.texture?1:0);
+      if(g.texture){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,g.texture);}
+      if(g.blend)gl.depthMask(false);
+      gl.drawElements(gl.TRIANGLES,g.count,gl.UNSIGNED_INT,g.start*4);
+      if(g.blend)gl.depthMask(true);
+    }}
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
